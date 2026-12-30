@@ -1,0 +1,295 @@
+name: TB322FC macOS 27.3 Encrypted Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      root_partition:
+        description: Target LUN 0 GPT partition name for unixnu-root.img (e.g. unixnu or rootfs)
+        type: string
+        default: unixnu
+      data_gib:
+        description: Writable APFS Data seed capacity in GiB
+        type: string
+        default: '90'
+      build_root_image:
+        description: Also generate and encrypt the ~16.4 GiB unixnu-root.img (split 1 GiB age chunks)
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tb322fc-macos-release
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  UNIXNU_IPSW_JOBS: 16
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+  ARTIFACT_RECIPIENT: ${{ vars.UNIXNU_ARTIFACT_RECIPIENT }}
+
+jobs:
+  release:
+    runs-on: macos-26
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify device secrets and age public recipient
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+          UNIXNU_GPU_FW_AGE_KEY: ${{ secrets.UNIXNU_GPU_FW_AGE_KEY }}
+        run: |
+          if [[ ! $UNIXNU_UNIQUE_CHIP_ID =~ ^[0-9a-fA-F]{16}$ ||
+                $UNIXNU_UNIQUE_CHIP_ID == 0000000000000000 ||
+                -z $UNIXNU_LAB_PASSWORD ||
+                -z $UNIXNU_GPU_FW_AGE_KEY ||
+                ! $ARTIFACT_RECIPIENT =~ ^age1[0-9a-z]+$ ]]; then
+            printf 'Configure secrets UNIXNU_UNIQUE_CHIP_ID, UNIXNU_LAB_PASSWORD, UNIXNU_GPU_FW_AGE_KEY and var UNIXNU_ARTIFACT_RECIPIENT (age1...).\n' >&2
+            exit 1
+          fi
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Check out pinned UniXNU, mu_wide_platforms, and PianoA830 core
+        run: |
+          mkdir -p .work
+          git clone --filter=blob:none --no-checkout https://github.com/UniXNU/UniXNU.git .work/UniXNU
+          git -C .work/UniXNU fetch --depth 1 origin f383c9fad229bee0e9b2161fd05c6eaf78bc858e
+          git -C .work/UniXNU checkout --detach FETCH_HEAD
+          git -C .work/UniXNU submodule update --init --depth 1 -- \
+            kits/VerifiedRoot kits/XnuPrelink kits/AdrenoPM4 \
+            drivers/ArmDTPlatform drivers/ArmCpu drivers/DarwinBoot \
+            drivers/VirtioMmioBlock drivers/RamBlock \
+            drivers/AppleKeyStoreState drivers/SoftwareAES \
+            drivers/GopFramebuffer drivers/Adreno740 drivers/AdrenoMetal
+          git clone --filter=blob:none --no-checkout https://github.com/sunflower2333/mu_wide_platforms.git .work/mu_wide_platforms
+          git -C .work/mu_wide_platforms fetch --depth 1 origin 3e1d052064beb6e59cda3cfba87d50e6cc088174
+          git -C .work/mu_wide_platforms checkout --detach FETCH_HEAD
+          git -C .work/mu_wide_platforms submodule update --init --recursive --depth 1
+          git clone --filter=blob:none --no-checkout https://github.com/lenzhang/UniXNU-xiaomipad8pro.git .work/UniXNU-xiaomipad8pro
+          git -C .work/UniXNU-xiaomipad8pro fetch --depth 1 origin 5ba8df86d8957842d5f6e7a26b22b492b1e2746e
+          git -C .work/UniXNU-xiaomipad8pro sparse-checkout set --cone \
+            package/PianoA830 package/PianoPower package/PianoWifi \
+            package/PianoUsbHost package/PianoXhciHost package/PianoDwc3 \
+            package/PianoBacklight package/PianoInput package/PianoBluetooth \
+            package/PianoTouch package/PianoAudio package/PianoKeyboard \
+            package/common package/include data/usb-xhci \
+            tooling/native/piano-wifi-supplicant
+          git -C .work/UniXNU-xiaomipad8pro checkout --detach FETCH_HEAD
+      - name: Install host toolchain and Rust 1.98.0 (arm64e std)
+        run: |
+          df -h .
+          brew install llvm@22 lld@22 mtools dtc nasm acpica unifdef openssl@3 zstd age blacktop/tap/ipsw \
+            bison glslang ninja shaderc spirv-tools
+          echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix llvm@22)/bin" >> "$GITHUB_PATH"
+          llvm=$(brew --prefix llvm@22)
+          lld=$(brew --prefix lld@22)
+          mkdir -p .cache/edk2-llvm22
+          for tool in clang llvm-lib llvm-rc; do
+            ln -sfn "$llvm/bin/$tool" ".cache/edk2-llvm22/$tool"
+          done
+          ln -sfn "$lld/bin/lld-link" ".cache/edk2-llvm22/lld-link"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            brew install rustup-init
+            rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.98.0
+          fi
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Stage private TB322FC Adreno 830 GPU firmware (ephemeral)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UNIXNU_GPU_FW_AGE_KEY: ${{ secrets.UNIXNU_GPU_FW_AGE_KEY }}
+        run: |
+          set -euo pipefail
+          fw_dir="$RUNNER_TEMP/tb322fc-gpu-fw"
+          rm -rf "$fw_dir"
+          mkdir -p "$fw_dir"
+          gh release download tb322fc-gpu-fw-private --repo "$GITHUB_REPOSITORY" \
+            --pattern tb322fc-gpu-fw.tar.zst.age --dir "$RUNNER_TEMP" --clobber
+          key_file="$RUNNER_TEMP/gpu-fw.key"
+          umask 077
+          printf '%s\n' "$UNIXNU_GPU_FW_AGE_KEY" > "$key_file"
+          age -d -i "$key_file" "$RUNNER_TEMP/tb322fc-gpu-fw.tar.zst.age" | zstd -d | tar -xf - -C "$fw_dir"
+          rm -f "$key_file" "$RUNNER_TEMP/tb322fc-gpu-fw.tar.zst.age"
+          test -f "$fw_dir/qcom/gen80000_gmu.bin"
+          test -f "$fw_dir/qcom/sm8750/gen80000_zap.mbn"
+          test -f "$fw_dir/novatek_ts_csot_3k_fw.bin"
+          test -f "$fw_dir/awinic/y700-gen4-speakers.bin"
+          test -f "$fw_dir/qca/brhbtfw20.tlv"
+          test -f "$fw_dir/qca/brhbtnv20.bin"
+          echo "Staged private TB322FC GPU/Touch/Audio/BT firmware into ephemeral runner temp."
+      - name: Restore Turnip A830 and metal2vulkan bridge cache
+        id: restore-gpu-userspace
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .work/UniXNU/.cache/mesa-venv
+            .work/UniXNU/.cache/mesa-work
+            .work/UniXNU/.cache/gpu-reference/metal2vulkan
+            .work/UniXNU/patches/mesa/tb322fc-turnip-a830.patch
+            .work/UniXNU/build/mesa-tu-macos27
+            .work/UniXNU/build/adreno-metal-bridge/macos27
+            ~/.cargo/registry
+          key: tb322fc-gpu-userspace-v1-${{ hashFiles('upstream.lock.json', 'scripts/build-tb322fc-adreno-metal.py') }}
+          restore-keys: |
+            tb322fc-gpu-userspace-v1-
+      - name: Compute content-addressed XNU cache keys
+        id: cache-key
+        env:
+          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+        run: |
+          python3 tools/ci_cache.py key --github-output "$GITHUB_OUTPUT"
+          python3 -c '
+          import hashlib, json, os
+          lock = json.load(open("upstream.lock.json"))
+          h = hashlib.sha256()
+          h.update(lock["os_profile"].encode())
+          h.update(lock["ipsw"]["kernelcache_sha256"].encode())
+          h.update(lock["unixnu"]["commit"].encode())
+          h.update(b":${{ inputs.data_gib }}:")
+          h.update(os.environ["UNIXNU_LAB_PASSWORD"].encode())
+          print("data-seed-key=tb322fc-data-seed-v2-" + h.hexdigest()[:16])
+          ' >> "$GITHUB_OUTPUT"
+      - name: Restore stable data.dbr seed cache
+        id: restore-data-seed
+        uses: actions/cache/restore@v4
+        with:
+          path: out/data-seed-cache
+          key: ${{ steps.cache-key.outputs.data-seed-key }}
+      - name: Restore pinned feeds cache
+        id: restore-feeds
+        uses: actions/cache/restore@v4
+        with:
+          path: .work/UniXNU/out/feeds
+          key: ${{ steps.cache-key.outputs.feeds-key }}
+      - name: Restore compiled XNU object cache
+        id: restore-xnu
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .work/UniXNU/out/tb322fc/*/tb322fc_macos/tree/build/xnu/ios-obj
+            .work/UniXNU/out/tb322fc/*/tb322fc_macos/tree/.cache/xnu-work
+            .work/UniXNU/out/tb322fc/*/tb322fc_macos/tree/.cache/fakeroot
+            .work/UniXNU/out/tb322fc/*/tb322fc_macos/tree/.cache/sources
+            .work/UniXNU/out/tb322fc/*/tb322fc_macos/.ci-cache
+          key: ${{ steps.cache-key.outputs.xnu-key }}
+      - name: Adopt cached XNU objects and refresh device scripts
+        run: python3 tools/ci_cache.py adopt --key "${{ steps.cache-key.outputs.xnu-key }}"
+      - name: Build Stage-3A macOS 27.3 Adreno 830 boot.img, Data seed, and unixnu-root.img
+        id: build
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+          TB322FC_GPU_FW_DIR: ${{ runner.temp }}/tb322fc-gpu-fw
+          TB322FC_REQUIRE_GPU_FW: '1'
+        run: |
+          set -euo pipefail
+          extra=()
+          if [[ "${{ inputs.build_root_image }}" == "true" ]]; then
+            extra+=(--build-root-image)
+          fi
+          if ! python3 tools/ci_release.py \
+            --root-partition "${{ inputs.root_partition }}" \
+            --data-gib "${{ inputs.data_gib }}" \
+            --data-dbr-cache out/data-seed-cache/data.dbr \
+            --toolchain .cache/edk2-llvm22 \
+            --out out/release \
+            --jobs 4 \
+            ${extra[@]+"${extra[@]}"} >"$RUNNER_TEMP/tb322fc-build.log" 2>&1; then
+            printf 'Stage-3A release build failed; full log will be encrypted and uploaded to a draft release.\n' >&2
+            exit 1
+          fi
+      - name: Clean ephemeral private GPU firmware directory
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/tb322fc-gpu-fw" "$RUNNER_TEMP/gpu-fw.key" "$RUNNER_TEMP/tb322fc-gpu-fw.tar.zst.age"
+      - name: Save Turnip A830 and metal2vulkan bridge cache
+        if: always() && !cancelled() && steps.restore-gpu-userspace.outputs.cache-hit != 'true' && hashFiles('.work/UniXNU/build/mesa-tu-macos27/src/freedreno/vulkan/libvulkan_freedreno.dylib') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .work/UniXNU/.cache/mesa-venv
+            .work/UniXNU/.cache/mesa-work
+            .work/UniXNU/.cache/gpu-reference/metal2vulkan
+            .work/UniXNU/patches/mesa/tb322fc-turnip-a830.patch
+            .work/UniXNU/build/mesa-tu-macos27
+            .work/UniXNU/build/adreno-metal-bridge/macos27
+            ~/.cargo/registry
+          key: tb322fc-gpu-userspace-v1-${{ hashFiles('upstream.lock.json', 'scripts/build-tb322fc-adreno-metal.py') }}
+      - name: Record XNU object cache when bootstrap objects exist
+        id: record-xnu
+        if: always() && !cancelled() && steps.restore-xnu.outputs.cache-hit != 'true'
+        run: |
+          if compgen -G ".work/UniXNU/out/tb322fc/*/tb322fc_macos/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json" >/dev/null; then
+            python3 tools/ci_cache.py record --key "${{ steps.cache-key.outputs.xnu-key }}"
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save XNU object cache
+        if: always() && !cancelled() && steps.record-xnu.outputs.ready == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .work/UniXNU/out/tb322fc/*/tb322fc_macos/tree/build/xnu/ios-obj
+            .work/UniXNU/out/tb322fc/*/tb322fc_macos/tree/.cache/xnu-work
+            .work/UniXNU/out/tb322fc/*/tb322fc_macos/tree/.cache/fakeroot
+            .work/UniXNU/out/tb322fc/*/tb322fc_macos/tree/.cache/sources
+            .work/UniXNU/out/tb322fc/*/tb322fc_macos/.ci-cache
+          key: ${{ steps.cache-key.outputs.xnu-key }}
+      - name: Save feeds cache
+        if: always() && !cancelled() && steps.restore-feeds.outputs.cache-hit != 'true' && hashFiles('.work/UniXNU/out/feeds/**') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .work/UniXNU/out/feeds
+          key: ${{ steps.cache-key.outputs.feeds-key }}
+      - name: Save stable data.dbr seed cache
+        if: always() && !cancelled() && steps.restore-data-seed.outputs.cache-hit != 'true' && hashFiles('out/data-seed-cache/data.dbr') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: out/data-seed-cache
+          key: ${{ steps.cache-key.outputs.data-seed-key }}
+      - name: Encrypt device-specific artifacts with age
+        id: package
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          for f in out/release/boot.img out/release/data.dbr out/release/release-manifest.json; do
+            [[ -f "$f" ]] && age -r "$ARTIFACT_RECIPIENT" -o "artifacts/${f##*/}.age" "$f"
+          done
+          if [[ -f out/release/unixnu-root.img ]]; then
+            zstd -T0 -3 -c out/release/unixnu-root.img \
+              | age -r "$ARTIFACT_RECIPIENT" \
+              | split -b 1024m -a 3 - artifacts/unixnu-root.img.zst.age.part-
+          fi
+          (cd artifacts && shasum -a 256 *.age* > SHA256SUMS)
+          ls -lh artifacts/
+      - name: Encrypt diagnostic log on failure
+        id: failure_report
+        if: ${{ failure() && steps.build.outcome == 'failure' }}
+        run: |
+          mkdir -p diagnostics
+          age -r "$ARTIFACT_RECIPIENT" -o diagnostics/tb322fc-build.log.age "$RUNNER_TEMP/tb322fc-build.log"
+      - name: Publish encrypted artifacts to a Draft Release
+        if: ${{ !cancelled() && (steps.package.outcome == 'success' || steps.failure_report.outcome == 'success') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_STATUS: ${{ steps.package.outcome }}
+        run: |
+          tag="tb322fc-macos27-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if [[ "$PACKAGE_STATUS" == "success" ]]; then
+            files=(artifacts/*.age* artifacts/SHA256SUMS)
+            notes="Encrypted TB322FC macOS 27.3 (26C5035r) Stage-2 Desktop artifacts targeting partition '${{ inputs.root_partition }}'."
+          else
+            files=(diagnostics/tb322fc-build.log.age)
+            notes="Encrypted build log from an unsuccessful TB322FC macOS 27.3 run."
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
+            --title "TB322FC macOS 27.3 (run ${GITHUB_RUN_NUMBER})" \
+            --notes "$notes" "${files[@]}"

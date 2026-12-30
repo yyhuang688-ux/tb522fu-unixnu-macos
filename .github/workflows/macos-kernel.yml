@@ -1,0 +1,136 @@
+name: TB322FC macOS 27.3 Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: native = compile/link XNU + TB322FC archives; prelink = also prelink macOS 27.3 kernelcache + LZMA
+        type: choice
+        options: [native, prelink]
+        default: prelink
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tb322fc-macos-kernel
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+
+jobs:
+  kernel:
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - name: Check out UniXNU-tb322fc
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check out pinned UniXNU/UniXNU
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: f383c9fad229bee0e9b2161fd05c6eaf78bc858e
+          path: .work/UniXNU
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install host build tools
+        run: |
+          brew install llvm lld mtools dtc unifdef age
+          echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          {
+            echo "CI_XCODE_VERSION=$(xcodebuild -version | tr '\n' ' ' | sed 's/  */ /g')"
+            echo "CI_MACOS_SDK=$(xcrun --sdk macosx --show-sdk-version)"
+            echo "CI_IPHONEOS_SDK=$(xcrun --sdk iphoneos --show-sdk-version)"
+            echo "CI_HOST=$(sw_vers -productVersion)-$(uname -m)"
+          } >> "$GITHUB_ENV"
+      - name: Initialize required UniXNU submodules and PianoA830 core
+        run: |
+          git -C .work/UniXNU submodule update --init --depth 1 -- \
+            kits/VerifiedRoot kits/XnuPrelink kits/AdrenoPM4 \
+            drivers/ArmDTPlatform drivers/ArmCpu drivers/DarwinBoot \
+            drivers/VirtioMmioBlock drivers/RamBlock \
+            drivers/AppleKeyStoreState drivers/SoftwareAES \
+            drivers/GopFramebuffer drivers/Adreno740 drivers/AdrenoMetal
+          git clone --filter=blob:none --no-checkout https://github.com/lenzhang/UniXNU-xiaomipad8pro.git .work/UniXNU-xiaomipad8pro
+          git -C .work/UniXNU-xiaomipad8pro fetch --depth 1 origin 5ba8df86d8957842d5f6e7a26b22b492b1e2746e
+          git -C .work/UniXNU-xiaomipad8pro sparse-checkout set --cone package/PianoA830 package/include
+          git -C .work/UniXNU-xiaomipad8pro checkout --detach FETCH_HEAD
+      - name: Compute content-addressed XNU cache keys
+        id: cache-key
+        run: python3 tools/ci_cache.py key --github-output "$GITHUB_OUTPUT"
+      - name: Restore pinned feeds cache
+        id: restore-feeds
+        uses: actions/cache/restore@v4
+        with:
+          path: .work/UniXNU/out/feeds
+          key: ${{ steps.cache-key.outputs.feeds-key }}
+      - name: Restore compiled XNU object cache
+        id: restore-xnu
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .work/UniXNU/out/tb322fc/*/tb322fc_macos/tree/build/xnu/ios-obj
+            .work/UniXNU/out/tb322fc/*/tb322fc_macos/tree/.cache/xnu-work
+            .work/UniXNU/out/tb322fc/*/tb322fc_macos/tree/.cache/fakeroot
+            .work/UniXNU/out/tb322fc/*/tb322fc_macos/tree/.cache/sources
+            .work/UniXNU/out/tb322fc/*/tb322fc_macos/.ci-cache
+          key: ${{ steps.cache-key.outputs.xnu-key }}
+      - name: Adopt cached XNU objects and refresh device scripts
+        run: python3 tools/ci_cache.py adopt --key "${{ steps.cache-key.outputs.xnu-key }}"
+      - name: Build native arm64e kernel and TB322FC driver archives
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          JOBS: '4'
+        run: python3 tools/ci_kernel.py ${{ inputs.stage }}
+      - name: Record XNU cache state
+        run: python3 tools/ci_cache.py record --key "${{ steps.cache-key.outputs.xnu-key }}"
+      - name: Save XNU object cache
+        if: success() && steps.restore-xnu.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .work/UniXNU/out/tb322fc/*/tb322fc_macos/tree/build/xnu/ios-obj
+            .work/UniXNU/out/tb322fc/*/tb322fc_macos/tree/.cache/xnu-work
+            .work/UniXNU/out/tb322fc/*/tb322fc_macos/tree/.cache/fakeroot
+            .work/UniXNU/out/tb322fc/*/tb322fc_macos/tree/.cache/sources
+            .work/UniXNU/out/tb322fc/*/tb322fc_macos/.ci-cache
+          key: ${{ steps.cache-key.outputs.xnu-key }}
+      - name: Save feeds cache
+        if: success() && steps.restore-feeds.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .work/UniXNU/out/feeds
+          key: ${{ steps.cache-key.outputs.feeds-key }}
+      - name: Build Stage 2 NativeSoftMetal.bundle
+        run: python3 scripts/build-tb322fc-soft-metal.py --out out/softmetal
+      - name: Prepare clean-room upload bundle (encrypt prelinked kernel when age recipient is set)
+        env:
+          ARTIFACT_RECIPIENT: ${{ vars.UNIXNU_ARTIFACT_RECIPIENT }}
+        run: |
+          set -euo pipefail
+          mkdir -p out/upload/archives
+          cp .work/UniXNU/out/tb322fc/*/tb322fc_macos/tree/build/tb322fc-*/lib*.a out/upload/archives/
+          cp -R out/softmetal/NativeSoftMetal.bundle out/upload/
+          k_lzma=$(find .work/UniXNU/out/tb322fc -name 'kernel.macho.lzma' | head -n 1 || true)
+          if [[ -n "$k_lzma" && -f "$k_lzma" ]]; then
+            shasum -a 256 "$k_lzma" | awk '{print "{\"kernel_lzma_sha256\": \"" $1 "\"}"}' > out/upload/prelink-report.json
+            if [[ "$ARTIFACT_RECIPIENT" =~ ^age1[0-9a-z]+$ ]]; then
+              age -r "$ARTIFACT_RECIPIENT" -o out/upload/kernel.macho.lzma.age "$k_lzma"
+              echo "Encrypted kernel.macho.lzma -> kernel.macho.lzma.age"
+            else
+              echo "UNIXNU_ARTIFACT_RECIPIENT not set: skipping Apple-derived kernel upload (clean-room policy)."
+            fi
+          fi
+      - name: Upload Stage-1/2 open-source & encrypted outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: tb322fc-macos27-${{ inputs.stage }}-${{ github.run_id }}
+          path: out/upload/
+          retention-days: 14
