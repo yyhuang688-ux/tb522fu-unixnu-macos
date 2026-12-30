@@ -29,7 +29,7 @@
       "gen80000_zap.mbn": {
         "source": "qcom/sm8750/gen80000_zap.mbn",
         "bytes": 12088,
-        "sha256": "1dc9a3f5287ee2536a2e584f7740d388c9ea015a92c65e53061e9c18ec1e2532",
+        "sha256": "80eeed4d09cb1e22b6b1532da161e3b50079338ca2f28ee7fb01a6bf6a7bf8f0",
         "symbol": "native_adreno_zap_image",
         "header": "ZAP"
       }
