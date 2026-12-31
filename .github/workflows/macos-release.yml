@@ -27,26 +27,17 @@ env:
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
   UNIXNU_IPSW_JOBS: 16
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
   ARTIFACT_RECIPIENT: ${{ vars.UNIXNU_ARTIFACT_RECIPIENT }}
 
 jobs:
   release:
-    runs-on: macos-15-intel
+    runs-on: macos-26
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Select latest available Xcode
-        run: |
-          xcode_app=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1)
-          if [ -z "$xcode_app" ]; then
-            echo "No Xcode found under /Applications" >&2
-            exit 1
-          fi
-          echo "Selected Xcode: $xcode_app"
-          echo "DEVELOPER_DIR=$xcode_app/Contents/Developer" >> "$GITHUB_ENV"
-          xcodebuild -version
       - name: Verify device secrets and age public recipient
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
