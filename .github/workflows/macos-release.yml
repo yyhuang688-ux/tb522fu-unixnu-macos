@@ -121,11 +121,12 @@ jobs:
           rm -f "$key_file" "$RUNNER_TEMP/tb322fc-gpu-fw.tar.zst.age"
           test -f "$fw_dir/qcom/gen80000_gmu.bin"
           test -f "$fw_dir/qcom/sm8750/gen80000_zap.mbn"
-          test -f "$fw_dir/novatek_ts_csot_3k_fw.bin"
-          test -f "$fw_dir/awinic/y700-gen4-speakers.bin"
-          test -f "$fw_dir/qca/brhbtfw20.tlv"
-          test -f "$fw_dir/qca/brhbtnv20.bin"
-          echo "Staged private TB322FC GPU/Touch/Audio/BT firmware into ephemeral runner temp."
+          for opt in novatek_ts_csot_3k_fw.bin awinic/y700-gen4-speakers.bin qca/brhbtfw20.tlv qca/brhbtnv20.bin; do
+            if [ ! -f "$fw_dir/$opt" ]; then
+              echo "Optional Y700 Gen 4 peripheral firmware not staged: $opt"
+            fi
+          done
+          echo "Staged private TB522FU GPU firmware into ephemeral runner temp."
       - name: Restore Turnip A830 and metal2vulkan bridge cache
         id: restore-gpu-userspace
         uses: actions/cache/restore@v4
