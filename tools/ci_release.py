@@ -155,7 +155,10 @@ def build_gpu_addon(metal_bundle: Path, apfs_shim: Path, out_path: Path) -> None
         for rel, exp_len, exp_sha in fw_pins:
             p = fw_root / rel
             if not p.is_file():
-                raise SystemExit(f"Missing private TB322FC firmware for NGPUADD2: {p}")
+                # 这些是 Y700 四代专属外设固件，TB522FU 无法提供：缺失时跳过打包，
+                # 内核端按路径查找不到会返回错误，由对应驱动自行处理；文件存在时仍强制校验长度与哈希。
+                print(f"Optional Y700 Gen 4 peripheral firmware skipped in NGPUADD2: {rel}")
+                continue
             data = p.read_bytes()
             got_sha = hashlib.sha256(data).hexdigest()
             if len(data) != exp_len or got_sha != exp_sha:
