@@ -83,7 +83,7 @@ def build_compile_cmd(
             "-Wno-c99-designator",
             "-Wno-reorder-init-list",
             "-Wno-deprecated-enum-enum-conversion",
-            "-Wno-unnecessary-virtual-specifier",
+            "-Wno-unknown-warning-option",
         ]
     cmd += extra_flags + base_warn
     for inc in include_dirs:

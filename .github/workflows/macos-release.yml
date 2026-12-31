@@ -193,6 +193,23 @@ jobs:
           key: ${{ steps.cache-key.outputs.xnu-key }}
       - name: Adopt cached XNU objects and refresh device scripts
         run: python3 tools/ci_cache.py adopt --key "${{ steps.cache-key.outputs.xnu-key }}"
+      - name: Patch Xcode 26.3 warning-flag compatibility in UniXNU
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          targets = list((Path('.work/UniXNU')).rglob('*.py')) + list((Path('.work/UniXNU')).rglob('*.sh'))
+          patched = 0
+          for p in targets:
+              try:
+                  s = p.read_text(encoding='utf-8')
+              except Exception:
+                  continue
+              if '-Wno-unnecessary-virtual-specifier' in s:
+                  p.write_text(s.replace('-Wno-unnecessary-virtual-specifier', '-Wno-unknown-warning-option'), encoding='utf-8')
+                  print('patched:', p)
+                  patched += 1
+          print(f'Patched {patched} file(s) for Xcode 26.3 compatibility.')
+          PY
       - name: Build Stage-3A macOS 27.3 Adreno 830 boot.img, Data seed, and unixnu-root.img
         id: build
         env:
